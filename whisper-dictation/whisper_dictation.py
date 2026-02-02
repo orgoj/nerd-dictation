@@ -15,6 +15,14 @@ def play_beep():
 
 def type_text(text, args):
     if not text: return
+    
+    # BLACKLIST: Whisper hallucinations to ignore
+    blacklist = ["titulky", "johnyx", "vytvořil", "děkuji", "sledování", "příjemný poslech", "odebírejte"]
+    for bad in blacklist:
+        if bad in text.lower():
+            sys.stderr.write(f" [FILTERED: {bad}]\n")
+            return
+
     sys.stderr.write(f" [TYPE] {text}\n")
     subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "0", "--", text], check=False)
 
