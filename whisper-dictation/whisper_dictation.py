@@ -3,113 +3,111 @@ import os
 import sys
 import subprocess
 import time
+import argparse
 import numpy as np
-
-# Okamžitě hlásíme start
-sys.stderr.write("--- [1/5] STARTING SCRIPT ---\n")
-
-# 1. Start audio capture (PW-CAT)
-SAMPLE_RATE = 44100
-sys.stderr.write("--- [2/5] ACTIVATING AUDIO (pw-cat) ---\n")
-try:
-    cmd = ["pw-cat", "--record", "--format=s16", "--rate", str(SAMPLE_RATE), "--channels=1", "-"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=sys.stderr)
-    sys.stderr.write(">>> Audio stream opened. Headset should have beeped.\n")
-except Exception as e:
-    sys.stderr.write(f"!!! FAILED TO START AUDIO: {e}\n")
-    sys.exit(1)
-
-# 2. Imports (can be slow)
-sys.stderr.write("--- [3/5] IMPORTING LIBRARIES (Whisper/NumPy) ---\n")
 from faster_whisper import WhisperModel
-sys.stderr.write(">>> Libraries loaded.\n")
 
-# 3. Model Loading
-sys.stderr.write("--- [4/5] LOADING MODEL INTO GPU (LARGE-V3) ---\n")
-os.environ["HF_HUB_OFFLINE"] = "1" # Force offline
-try:
-    # Explicitly set compute_type to int8 for GTX 1070 stability
-    model = WhisperModel("large-v3", device="cuda", compute_type="int8", local_files_only=True)
-    sys.stderr.write(">>> GPU Model loaded successfully.\n")
-except Exception as e:
-    sys.stderr.write(f"!!! GPU Load failed: {e}. Retrying online...\n")
-    os.environ["HF_HUB_OFFLINE"] = "0"
-    model = WhisperModel("large-v3", device="cuda", compute_type="int8")
+def play_beep():
+    try:
+        subprocess.run(["pw-play", "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga"], check=False)
+    except:
+        pass
 
-sys.stderr.write("--- [5/5] SYSTEM READY! STARTING STREAM ---\n")
-
-def type_text(text):
+def type_text(text, args):
     if not text: return
-    sys.stderr.write(f"\n[TYPING] {text}\n")
+    sys.stderr.write(f" [TYPE] {text}\n")
     subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "0", "--", text], check=False)
 
-def run_dictation():
+def run_dictation(args):
+    # 1. Start audio capture immediately
+    sys.stderr.write(f"--- ACTIVATING AUDIO ({args.sample_rate}Hz) ---\n")
+    play_beep()
+    cmd = ["pw-cat", "--record", "--format=s16", "--rate", str(args.sample_rate), "--channels=1", "-"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=sys.stderr)
+
+    # 2. Load model
+    sys.stderr.write(f"--- LOADING MODEL ({args.model.upper()}) ---\n")
+    if args.offline:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+    
+    model = WhisperModel(
+        args.model, 
+        device=args.device, 
+        compute_type=args.compute_type, 
+        local_files_only=args.offline
+    )
+    sys.stderr.write("--- SYSTEM READY ---\n")
+
     audio_buffer = np.array([], dtype=np.float32)
-    last_processed_pos = 0
-    last_heartbeat = time.time()
-    last_transcribe = time.time()
+    last_process_time = time.time()
     
     try:
         while True:
-            # Read chunk (0.1s)
-            raw_data = proc.stdout.read(8820)
-            if not raw_data:
-                sys.stderr.write("\n!!! LOST AUDIO STREAM !!!\n")
-                break
+            # Read chunk
+            raw_data = proc.stdout.read(int(args.sample_rate * 0.1 * 2)) # 0.1s
+            if not raw_data: break
             
             chunk = np.frombuffer(raw_data, dtype=np.int16).astype(np.float32) / 32768.0
             audio_buffer = np.append(audio_buffer, chunk)
             
             now = time.time()
+            rms = np.sqrt(np.mean(chunk**2)) if len(chunk) > 0 else 0
             
-            # Heartbeat every 1 second
-            if now - last_heartbeat > 1.0:
-                rms = np.sqrt(np.mean(chunk**2)) if len(chunk) > 0 else 0
-                sys.stderr.write(f"\r[HEARTBEAT] {time.strftime('%H:%M:%S')} | Audio Vol: {rms:.4f} | Buf: {len(audio_buffer)/SAMPLE_RATE:.1f}s ")
-                sys.stderr.flush()
-                last_heartbeat = now
+            # Phrase detection logic
+            silence_timeout = rms < args.vad_threshold and (now - last_process_time > args.silence_limit)
+            buffer_full = len(audio_buffer) > args.sample_rate * args.buffer_limit
+            
+            if (silence_timeout or buffer_full) and len(audio_buffer) > args.sample_rate * 0.5:
+                if args.debug:
+                    sys.stderr.write(f"\n[DEBUG] Transcribing {len(audio_buffer)/args.sample_rate:.2f}s of audio...\n")
 
-            # Transcribe logic
-            if now - last_transcribe > 1.5 and len(audio_buffer) > last_processed_pos + (SAMPLE_RATE * 0.5):
-                new_audio = audio_buffer[last_processed_pos:]
-                
-                # Resample to 16kHz
-                audio_16k = np.interp(
-                    np.linspace(0, len(new_audio), int(len(new_audio) * 16000 / SAMPLE_RATE)),
-                    np.arange(len(new_audio)),
-                    new_audio
-                ).astype(np.float32)
-
-                segments, _ = model.transcribe(
-                    audio_16k, 
-                    language="cs", 
-                    beam_size=5,
+                segments, info = model.transcribe(
+                    audio_buffer, 
+                    language=args.lang, 
+                    beam_size=args.beam_size, 
                     vad_filter=True,
-                    vad_parameters=dict(min_silence_duration_ms=700),
-                    no_speech_threshold=0.6
+                    initial_prompt=args.prompt
                 )
                 
-                current_text = ""
-                for s in segments:
-                    if s.no_speech_prob < 0.6:
-                        current_text += s.text
-                current_text = current_text.strip()
-                if current_text:
-                    sys.stderr.write(f"\n[RECOGNIZED] '{current_text}'")
-                    type_text(current_text + " ")
-                
-                last_processed_pos = len(audio_buffer)
-                last_transcribe = now
+                if args.debug:
+                    sys.stderr.write(f"[DEBUG] VAD: {info.vad_options}\n")
 
-            # Buffer cleanup
-            if len(audio_buffer) > SAMPLE_RATE * 30:
-                audio_buffer = audio_buffer[last_processed_pos:]
-                last_processed_pos = 0
+                phrase = " ".join([s.text for s in segments if s.no_speech_prob < 0.4]).strip()
+                if phrase:
+                    type_text(phrase + " ", args)
+                elif args.debug:
+                    sys.stderr.write("[DEBUG] No phrase detected or low confidence.\n")
+                
+                audio_buffer = np.array([], dtype=np.float32)
+                last_process_time = now
+            
+            if rms >= args.vad_threshold:
+                last_process_time = now
+                
+            # Heartbeat (only if verbose or in terminal)
+            if args.debug or (int(now * 5) % 5 == 0):
+                sys.stderr.write(f"\r[LIVE] Vol: {rms:.4f} | Buf: {len(audio_buffer)/args.sample_rate:.1f}s ")
+                sys.stderr.flush()
 
     except KeyboardInterrupt:
-        sys.stderr.write("\n--- USER STOPPED (Ctrl+C) ---\n")
+        sys.stderr.write("\n--- STOPPED ---\n")
     finally:
         proc.terminate()
 
 if __name__ == "__main__":
-    run_dictation()
+    parser = argparse.ArgumentParser(description="Whisper Dictation CLI")
+    parser.add_argument("--model", default="large-v3", help="Whisper model size")
+    parser.add_argument("--beam-size", type=int, default=5, help="Beam size for transcription")
+    parser.add_argument("--device", default="cuda", help="cuda or cpu")
+    parser.add_argument("--compute-type", default="int8", help="int8, float16, etc.")
+    parser.add_argument("--lang", default="cs", help="Language code")
+    parser.add_argument("--sample-rate", type=int, default=16000, help="Audio sample rate")
+    parser.add_argument("--vad-threshold", type=float, default=0.01, help="RMS threshold for silence")
+    parser.add_argument("--silence-limit", type=float, default=0.8, help="Seconds of silence to trigger transcription")
+    parser.add_argument("--buffer-limit", type=float, default=7.0, help="Max seconds of audio before forced transcription")
+    parser.add_argument("--offline", type=bool, default=True, help="Force offline mode")
+    parser.add_argument("--prompt", default="Diktování v češtině.", help="Initial prompt for Whisper")
+    parser.add_argument("--debug", action="store_true", help="Zobrazit podrobné ladicí informace")
+    
+    args = parser.parse_args()
+    run_dictation(args)
