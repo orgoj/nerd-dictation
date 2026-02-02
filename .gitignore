@@ -7,3 +7,8 @@ __pycache__/
 
 # Fallback location used for the language model.
 /model
+
+whisper-dictation/venv/
+
+*.zip
+

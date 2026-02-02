@@ -1,0 +1,21 @@
+[tools]
+python = "3.12"
+uv = "latest"
+
+[env]
+# --seed je aby mel pip
+_.python.venv = { path = ".venv", create = true, uv_create_args = ['--seed'] }
+
+[tasks.install]
+description = "Install the virtual environment"
+run = "uv pip install -r requirements.txt"
+
+
+[tasks.reinstall_venv]
+description = "Reinstall the virtual environment"
+run = """
+#!/bin/bash -x
+rm -rf .venv
+mise i -q
+"""
+depends_post = "install"
