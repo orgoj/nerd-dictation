@@ -29,16 +29,22 @@ def run_dictation(args):
     # Pause state
     paused = False
 
-    def on_press(key):
+    def toggle_pause(signum=None, frame=None):
         nonlocal paused
+        paused = not paused
+        status = "PAUSED" if paused else "RESUMED"
+        sys.stderr.write(f"\n--- {status} ---\n")
+
+    def on_press(key):
         try:
-            # Check for 'p' key press specifically
             if hasattr(key, 'char') and key.char == 'p':
-                paused = not paused
-                status = "PAUSED" if paused else "RESUMED"
-                sys.stderr.write(f"\n--- {status} ---\n")
+                toggle_pause()
         except:
             pass
+
+    # Handle SIGUSR1 for external pausing
+    import signal
+    signal.signal(signal.SIGUSR1, toggle_pause)
 
     # Start keyboard listener
     listener = keyboard.Listener(on_press=on_press)
