@@ -9,9 +9,12 @@ from faster_whisper import WhisperModel
 import select
 import signal
 
-def play_beep():
+# 1. PÍPNUTÍ
+def play_pip(action):
     try:
-        subprocess.run(["pw-play", "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga"], check=False)
+        freq = 800 if action == "resume" else 400
+        duration = 0.1 if action == "resume" else 0.4
+        os.system(f'play -q -n synth {duration} sine {freq} > /dev/null 2>&1 &')
     except:
         pass
 
@@ -24,30 +27,37 @@ def type_text(text, args):
     subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "0", "--", text], check=False)
 
 def run_dictation(args):
-    paused = False
-    exit_requested = False
+    # State management using local variables
+    class State:
+        paused = False
+        exit_requested = False
+    
+    state = State()
 
     def toggle_pause(signum=None, frame=None):
-        nonlocal paused
-        paused = not paused
-        status = "PAUSED" if paused else "RESUMED"
+        state.paused = not state.paused
+        status = "PAUSED" if state.paused else "RESUMED"
         sys.stderr.write(f"\n--- {status} ---\n")
+        play_pip("pause" if state.paused else "resume")
 
     def handle_sigint(signum, frame):
-        nonlocal paused, exit_requested
-        if paused:
+        if state.paused:
             sys.stderr.write("\n--- EXITING... ---\n")
-            exit_requested = True
+            state.exit_requested = True
         else:
             sys.stderr.write("\n--- PAUSED (Press Ctrl+C again to EXIT or 'p' ENTER to RESUME) ---\n")
-            paused = True
+            state.paused = True
+            play_pip("pause")
 
-    # Register signals
-    signal.signal(signal.SIGUSR1, toggle_pause)
+    # SIGINT (Ctrl+C) is critical. 
+    # Python's default behavior is to raise KeyboardInterrupt.
+    # By setting a handler, we override this, but we MUST make sure 
+    # the main loop doesn't collapse.
     signal.signal(signal.SIGINT, handle_sigint)
+    signal.signal(signal.SIGUSR1, toggle_pause)
 
     sys.stderr.write("--- ACTIVATING AUDIO ---\n")
-    play_beep()
+    play_pip("resume")
     cmd = ["pw-cat", "--record", "--format=s16", "--rate", str(args.sample_rate), "--channels=1", "-"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=sys.stderr)
 
@@ -62,24 +72,27 @@ def run_dictation(args):
     audio_buffer = np.array([], dtype=np.float32)
     last_process_time = time.time()
     
-    try:
-        while not exit_requested:
-            # Multi-input monitoring
-            r, _, _ = select.select([sys.stdin, proc.stdout], [], [], 0.05)
+    # THE MAIN LOOP must be extremely resilient
+    while not state.exit_requested:
+        try:
+            # We use select with a timeout to keep the loop spinning
+            r, _, _ = select.select([sys.stdin, proc.stdout], [], [], 0.1)
             
             if sys.stdin in r:
                 line = sys.stdin.readline().lower()
-                if 'p' in line:
-                    if paused: toggle_pause()
+                if 'p' in line and state.paused:
+                    state.paused = False
+                    sys.stderr.write("\n--- RESUMED ---\n")
+                    play_pip("resume")
                 elif 'q' in line:
-                    exit_requested = True
+                    state.exit_requested = True
 
             if proc.stdout in r:
                 raw_data = proc.stdout.read(int(args.sample_rate * 0.1 * 2))
                 if not raw_data: break
                 
                 now = time.time()
-                if paused:
+                if state.paused:
                     audio_buffer = np.array([], dtype=np.float32)
                     last_process_time = now
                     if int(now * 2) % 2 == 0:
@@ -91,13 +104,11 @@ def run_dictation(args):
                 audio_buffer = np.append(audio_buffer, chunk)
                 rms = np.sqrt(np.mean(chunk**2)) if len(chunk) > 0 else 0
                 
-                silence_timeout = rms < args.vad_threshold and (now - last_process_time > args.silence_limit)
-                buffer_full = len(audio_buffer) > args.sample_rate * args.buffer_limit
-                
-                if (silence_timeout or buffer_full) and len(audio_buffer) > args.sample_rate * 0.5:
-                    segments, _ = model.transcribe(audio_buffer, language=args.lang, beam_size=args.beam_size, vad_filter=True, initial_prompt=args.prompt)
-                    phrase = " ".join([s.text for s in segments if s.no_speech_prob < 0.4]).strip()
-                    if phrase: type_text(phrase + " ", args)
+                if (rms < args.vad_threshold and (now - last_process_time > args.silence_limit)) or len(audio_buffer) > args.sample_rate * args.buffer_limit:
+                    if len(audio_buffer) > args.sample_rate * 0.5:
+                        segments, _ = model.transcribe(audio_buffer, language=args.lang, beam_size=args.beam_size, vad_filter=True, initial_prompt=args.prompt)
+                        phrase = " ".join([s.text for s in segments if s.no_speech_prob < 0.4]).strip()
+                        if phrase: type_text(phrase + " ", args)
                     audio_buffer = np.array([], dtype=np.float32)
                     last_process_time = now
                 
@@ -106,9 +117,18 @@ def run_dictation(args):
                     sys.stderr.write(f"\r[LIVE] Vol: {rms:.4f} | Buf: {len(audio_buffer)/args.sample_rate:.1f}s ")
                     sys.stderr.flush()
 
-    finally:
-        proc.terminate()
-        sys.stderr.write("--- DISCONNECTED ---\n")
+        except (KeyboardInterrupt, InterruptedError):
+            # This is where we "swallow" the interruption.
+            # The signal handler `handle_sigint` has already run and updated `state.paused`.
+            # We just need to keep the loop going.
+            continue
+        except Exception as e:
+            if not state.exit_requested:
+                sys.stderr.write(f"\nCRITICAL ERROR: {e}\n")
+                break
+
+    proc.terminate()
+    sys.stderr.write("\n--- DISCONNECTED ---\n")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Whisper Dictation CLI")
