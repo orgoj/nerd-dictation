@@ -34,11 +34,22 @@ def run_dictation(args):
     
     state = State()
 
+    def update_status_file():
+        status = "PAUSED" if state.paused else "LIVE"
+        try:
+            with open("/tmp/ndw.status", "w") as f:
+                f.write(status)
+            # Ensure the file is readable by everyone to avoid permission issues
+            os.chmod("/tmp/ndw.status", 0o666)
+        except Exception as e:
+            sys.stderr.write(f"Error updating status file: {e}\n")
+
     def toggle_pause(signum=None, frame=None):
         state.paused = not state.paused
         status = "PAUSED" if state.paused else "RESUMED"
         sys.stderr.write(f"\n--- {status} ---\n")
         play_pip("pause" if state.paused else "resume")
+        update_status_file()
 
     def handle_sigint(signum, frame):
         if state.paused:
@@ -48,6 +59,7 @@ def run_dictation(args):
             sys.stderr.write("\n--- PAUSED (Press Ctrl+C again to EXIT or 'p' ENTER to RESUME) ---\n")
             state.paused = True
             play_pip("pause")
+            update_status_file()
 
     # SIGINT (Ctrl+C) is critical. 
     # Python's default behavior is to raise KeyboardInterrupt.
@@ -58,6 +70,7 @@ def run_dictation(args):
 
     sys.stderr.write("--- ACTIVATING AUDIO ---\n")
     play_pip("resume")
+    update_status_file()
     cmd = ["pw-cat", "--record", "--format=s16", "--rate", str(args.sample_rate), "--channels=1", "-"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=sys.stderr)
 
@@ -84,6 +97,7 @@ def run_dictation(args):
                     state.paused = False
                     sys.stderr.write("\n--- RESUMED ---\n")
                     play_pip("resume")
+                    update_status_file()
                 elif 'q' in line:
                     state.exit_requested = True
 
@@ -128,6 +142,11 @@ def run_dictation(args):
                 break
 
     proc.terminate()
+    try:
+        if os.path.exists("/tmp/ndw.status"):
+            os.remove("/tmp/ndw.status")
+    except:
+        pass
     sys.stderr.write("\n--- DISCONNECTED ---\n")
 
 if __name__ == "__main__":
