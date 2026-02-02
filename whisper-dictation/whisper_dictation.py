@@ -6,6 +6,7 @@ import time
 import argparse
 import numpy as np
 from faster_whisper import WhisperModel
+from pynput import keyboard
 
 def play_beep():
     try:
@@ -16,7 +17,7 @@ def play_beep():
 def type_text(text, args):
     if not text: return
     
-    # BLACKLIST: Ignorujeme přesně tyto halucinované věty
+    # BLACKLIST: Ignorujeme přesně tuto halucinovanou větu
     if text.strip() == "Titulky vytvořil JohnyX.":
         sys.stderr.write(f" [FILTERED EXACT PHRASE: {text.strip()}]\n")
         return
@@ -25,6 +26,25 @@ def type_text(text, args):
     subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "0", "--", text], check=False)
 
 def run_dictation(args):
+    # Pause state
+    paused = False
+
+    def on_press(key):
+        nonlocal paused
+        try:
+            if hasattr(key, 'char') and key.char == 'p':
+                paused = not paused
+                status = "PAUSED" if paused else "RESUMED"
+                sys.stderr.write(f"\n--- {status} ---\n")
+                # Optional: beep on pause/resume
+                # play_beep()
+        except AttributeError:
+            pass
+
+    # Start keyboard listener
+    listener = keyboard.Listener(on_press=on_press)
+    listener.start()
+
     # 1. Start audio capture immediately
     sys.stderr.write(f"--- ACTIVATING AUDIO ({args.sample_rate}Hz) ---\n")
     play_beep()
@@ -42,7 +62,7 @@ def run_dictation(args):
         compute_type=args.compute_type, 
         local_files_only=args.offline
     )
-    sys.stderr.write("--- SYSTEM READY ---\n")
+    sys.stderr.write("--- SYSTEM READY (Press 'p' to PAUSE/RESUME) ---\n")
 
     audio_buffer = np.array([], dtype=np.float32)
     last_process_time = time.time()
@@ -53,6 +73,14 @@ def run_dictation(args):
             raw_data = proc.stdout.read(int(args.sample_rate * 0.1 * 2)) # 0.1s
             if not raw_data: break
             
+            if paused:
+                # Still drain the pipe to avoid buffer overflow, but discard data
+                last_process_time = time.time()
+                audio_buffer = np.array([], dtype=np.float32)
+                sys.stderr.write(f"\r[PAUSED] {time.strftime('%H:%M:%S')} ")
+                sys.stderr.flush()
+                continue
+
             chunk = np.frombuffer(raw_data, dtype=np.int16).astype(np.float32) / 32768.0
             audio_buffer = np.append(audio_buffer, chunk)
             
@@ -75,14 +103,9 @@ def run_dictation(args):
                     initial_prompt=args.prompt
                 )
                 
-                if args.debug:
-                    sys.stderr.write(f"[DEBUG] VAD: {info.vad_options}\n")
-
                 phrase = " ".join([s.text for s in segments if s.no_speech_prob < 0.4]).strip()
                 if phrase:
                     type_text(phrase + " ", args)
-                elif args.debug:
-                    sys.stderr.write("[DEBUG] No phrase detected or low confidence.\n")
                 
                 audio_buffer = np.array([], dtype=np.float32)
                 last_process_time = now
@@ -90,7 +113,7 @@ def run_dictation(args):
             if rms >= args.vad_threshold:
                 last_process_time = now
                 
-            # Heartbeat (only if verbose or in terminal)
+            # Heartbeat
             if args.debug or (int(now * 5) % 5 == 0):
                 sys.stderr.write(f"\r[LIVE] Vol: {rms:.4f} | Buf: {len(audio_buffer)/args.sample_rate:.1f}s ")
                 sys.stderr.flush()
@@ -98,6 +121,7 @@ def run_dictation(args):
     except KeyboardInterrupt:
         sys.stderr.write("\n--- STOPPED ---\n")
     finally:
+        listener.stop()
         proc.terminate()
 
 if __name__ == "__main__":
