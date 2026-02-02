@@ -146,3 +146,11 @@ Allows keeping VOSK loaded in memory while stopping recording and pausing the pr
 - Single-file codebase - only built-in modules except `vosk`
 - No background processes - manual activation only
 - VOSK outputs lowercase text - capitalization must be handled in user config
+
+## User Communication & Instruction Following
+
+- **STRICT ADHERENCE**: When the user provides a specific instruction or exact string (e.g., for filtering), follow it LITERALLY without any variations, "smart" adjustments, or additional cases.
+- **COMMIT POLICY**: "Commit" ALWAYS means performing a physical `git commit` with clear messages. Never use it as a synonym for "done".
+- **WHISPER DICTATION (ndw)**: The user uses a custom Whisper-based setup (`ndw`) on a GTX 1070. High accuracy and immediate hardware activation (beeping) are priorities.
+- **DEBUGGING**: Always provide clear, real-time heartbeat and status logs (stderr) when developing real-time tools.
+- **KNOWN ISSUES**: In `ndw`, terminal-based pause via `Ctrl+C` is unreliable and may exit the process. Use the external `ndw-pause` command (SIGUSR1) for consistent behavior.
