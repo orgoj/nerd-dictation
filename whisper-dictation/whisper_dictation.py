@@ -32,13 +32,12 @@ def run_dictation(args):
     def on_press(key):
         nonlocal paused
         try:
+            # Check for 'p' key press specifically
             if hasattr(key, 'char') and key.char == 'p':
                 paused = not paused
                 status = "PAUSED" if paused else "RESUMED"
                 sys.stderr.write(f"\n--- {status} ---\n")
-                # Optional: beep on pause/resume
-                # play_beep()
-        except AttributeError:
+        except:
             pass
 
     # Start keyboard listener
@@ -69,22 +68,25 @@ def run_dictation(args):
     
     try:
         while True:
-            # Read chunk
-            raw_data = proc.stdout.read(int(args.sample_rate * 0.1 * 2)) # 0.1s
+            # Read chunk (0.1s)
+            raw_data = proc.stdout.read(int(args.sample_rate * 0.1 * 2))
             if not raw_data: break
             
+            now = time.time()
+
             if paused:
-                # Still drain the pipe to avoid buffer overflow, but discard data
-                last_process_time = time.time()
+                # Flush data during pause
                 audio_buffer = np.array([], dtype=np.float32)
-                sys.stderr.write(f"\r[PAUSED] {time.strftime('%H:%M:%S')} ")
-                sys.stderr.flush()
+                last_process_time = now
+                if int(now * 2) % 2 == 0:
+                    sys.stderr.write(f"\r[PAUSED] {time.strftime('%H:%M:%S')} ")
+                    sys.stderr.flush()
                 continue
 
+            # Active dictation
             chunk = np.frombuffer(raw_data, dtype=np.int16).astype(np.float32) / 32768.0
             audio_buffer = np.append(audio_buffer, chunk)
             
-            now = time.time()
             rms = np.sqrt(np.mean(chunk**2)) if len(chunk) > 0 else 0
             
             # Phrase detection logic
@@ -95,7 +97,7 @@ def run_dictation(args):
                 if args.debug:
                     sys.stderr.write(f"\n[DEBUG] Transcribing {len(audio_buffer)/args.sample_rate:.2f}s of audio...\n")
 
-                segments, info = model.transcribe(
+                segments, _ = model.transcribe(
                     audio_buffer, 
                     language=args.lang, 
                     beam_size=args.beam_size, 
