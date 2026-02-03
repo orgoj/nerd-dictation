@@ -1,0 +1,1 @@
+- zkusit pouzit https://github.com/EtienneAb3d/WhisperHallu na odstraneni halucinaci whisper?

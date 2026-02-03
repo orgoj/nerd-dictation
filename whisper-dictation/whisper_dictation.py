@@ -9,6 +9,12 @@ from faster_whisper import WhisperModel
 import select
 import signal
 
+# FILTERED PHRASES - text in this list will not be typed
+FILTERED_PHRASES = [
+    "Titulky vytvořil JohnyX.",
+    "www.hradeckralove.org",
+]
+
 # 1. PÍPNUTÍ
 def play_pip(action):
     try:
@@ -20,8 +26,9 @@ def play_pip(action):
 
 def type_text(text, args):
     if not text: return
-    if text.strip() == "Titulky vytvořil JohnyX.":
-        sys.stderr.write(f" [FILTERED EXACT PHRASE: {text.strip()}]\n")
+    stripped_text = text.strip()
+    if stripped_text in FILTERED_PHRASES:
+        sys.stderr.write(f" [FILTERED EXACT PHRASE: {stripped_text}]\n")
         return
     sys.stderr.write(f" [TYPE] {text}\n")
     subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "0", "--", text], check=False)
@@ -31,7 +38,7 @@ def run_dictation(args):
     class State:
         paused = False
         exit_requested = False
-    
+
     state = State()
 
     def update_status_file():
@@ -47,23 +54,18 @@ def run_dictation(args):
     def toggle_pause(signum=None, frame=None):
         state.paused = not state.paused
         status = "PAUSED" if state.paused else "RESUMED"
-        sys.stderr.write(f"\n--- {status} ---\n")
+        timestamp = time.strftime('%H:%M:%S')
+        sys.stderr.write(f"\n--- {status} {timestamp} ---\n")
         play_pip("pause" if state.paused else "resume")
         update_status_file()
 
     def handle_sigint(signum, frame):
-        if state.paused:
-            sys.stderr.write("\n--- EXITING... ---\n")
-            state.exit_requested = True
-        else:
-            sys.stderr.write("\n--- PAUSED (Press Ctrl+C again to EXIT or 'p' ENTER to RESUME) ---\n")
-            state.paused = True
-            play_pip("pause")
-            update_status_file()
+        sys.stderr.write("\n--- EXITING... ---\n")
+        state.exit_requested = True
 
-    # SIGINT (Ctrl+C) is critical. 
+    # SIGINT (Ctrl+C) is critical.
     # Python's default behavior is to raise KeyboardInterrupt.
-    # By setting a handler, we override this, but we MUST make sure 
+    # By setting a handler, we override this, but we MUST make sure
     # the main loop doesn't collapse.
     signal.signal(signal.SIGINT, handle_sigint)
     signal.signal(signal.SIGUSR1, toggle_pause)
@@ -77,20 +79,20 @@ def run_dictation(args):
     sys.stderr.write(f"--- LOADING MODEL ({args.model.upper()}) ---\n")
     if args.offline:
         os.environ["HF_HUB_OFFLINE"] = "1"
-    
+
     model = WhisperModel(args.model, device=args.device, compute_type=args.compute_type, local_files_only=args.offline)
-    sys.stderr.write("--- SYSTEM READY ---\n")
-    sys.stderr.write("--- Controls: Ctrl+C = PAUSE | 'p' ENTER = RESUME | Ctrl+C (while paused) = EXIT ---\n")
+    sys.stderr.write("--- SYSTEM READY (ndw-pause to toggle) ---\n")
+    sys.stderr.write("--- Controls: Ctrl+C = EXIT | 'p' ENTER = RESUME (if paused via ndw-pause) ---\n")
 
     audio_buffer = np.array([], dtype=np.float32)
     last_process_time = time.time()
-    
+
     # THE MAIN LOOP must be extremely resilient
     while not state.exit_requested:
         try:
             # We use select with a timeout to keep the loop spinning
             r, _, _ = select.select([sys.stdin, proc.stdout], [], [], 0.1)
-            
+
             if sys.stdin in r:
                 line = sys.stdin.readline().lower()
                 if 'p' in line and state.paused:
@@ -104,20 +106,18 @@ def run_dictation(args):
             if proc.stdout in r:
                 raw_data = proc.stdout.read(int(args.sample_rate * 0.1 * 2))
                 if not raw_data: break
-                
+
                 now = time.time()
                 if state.paused:
                     audio_buffer = np.array([], dtype=np.float32)
                     last_process_time = now
-                    if int(now * 2) % 2 == 0:
-                        sys.stderr.write(f"\r[PAUSED] {time.strftime('%H:%M:%S')} ")
-                        sys.stderr.flush()
+                    # No longer printing blinking [PAUSED] time here
                     continue
 
                 chunk = np.frombuffer(raw_data, dtype=np.int16).astype(np.float32) / 32768.0
                 audio_buffer = np.append(audio_buffer, chunk)
                 rms = np.sqrt(np.mean(chunk**2)) if len(chunk) > 0 else 0
-                
+
                 if (rms < args.vad_threshold and (now - last_process_time > args.silence_limit)) or len(audio_buffer) > args.sample_rate * args.buffer_limit:
                     if len(audio_buffer) > args.sample_rate * 0.5:
                         segments, _ = model.transcribe(audio_buffer, language=args.lang, beam_size=args.beam_size, vad_filter=True, initial_prompt=args.prompt)
@@ -125,7 +125,7 @@ def run_dictation(args):
                         if phrase: type_text(phrase + " ", args)
                     audio_buffer = np.array([], dtype=np.float32)
                     last_process_time = now
-                
+
                 if rms >= args.vad_threshold: last_process_time = now
                 if args.debug or (int(now * 5) % 5 == 0):
                     sys.stderr.write(f"\r[LIVE] Vol: {rms:.4f} | Buf: {len(audio_buffer)/args.sample_rate:.1f}s ")
